@@ -43,7 +43,8 @@ export function withEdit(row: Row, edit: Partial<Row>): Row {
 }
 
 export interface PreviewRow {
-  checked: Pick<Row, 'Location' | 'NetID' | 'DryIceQty' | 'LN2Qty'>
+  /** The values the Check saw; if any differ now, the row was edited and needs a new Check. */
+  checked: Partial<Row>
   bucket: 'post' | 'no_account' | 'no_fund' | 'review'
   customerId: string
   fund: string
@@ -56,7 +57,7 @@ export interface Preview { checkedAt: string; rows: Record<string, PreviewRow> }
 export function checkFor(preview: Preview | null, row: Row): PreviewRow | null {
   const p = preview?.rows[row.RowID]
   if (!p) return null
-  const same = (['Location', 'NetID', 'DryIceQty', 'LN2Qty'] as const).every(k => (p.checked[k] ?? '') === row[k])
+  const same = (Object.keys(p.checked) as Column[]).every(k => (p.checked[k] ?? '') === (row[k] ?? ''))
   return same ? p : null
 }
 

@@ -3,7 +3,7 @@ import { config } from './config'
 import { googleLoginReady, loadGoogle, signInWithGoogle } from './googleLogin'
 import { connect, takeLoginNote } from './session'
 
-/** Shown until this browser is signed in. */
+/** Shown until this browser is signed in. Same look as the desktop app. */
 export function Login() {
   const ready = googleLoginReady()
   const [note] = useState(takeLoginNote)
@@ -12,7 +12,6 @@ export function Login() {
   const [pasting, setPasting] = useState(!ready)
   const [token, setToken] = useState('')
 
-  // Load Google's script before the click, so the browser doesn't block the sign-in window.
   useEffect(() => { if (ready) loadGoogle().catch(e => setError((e as Error).message)) }, [ready])
 
   async function signIn() {
@@ -21,57 +20,44 @@ export function Login() {
       const { email, githubToken } = await signInWithGoogle()
       await connect(githubToken, email)
       location.reload()
-    } catch (e) {
-      setError((e as Error).message); setBusy(false)
-    }
+    } catch (e) { setError((e as Error).message); setBusy(false) }
   }
 
   async function useToken(e: FormEvent) {
     e.preventDefault()
     if (!token.trim()) return
     setBusy(true); setError('')
-    try {
-      await connect(token)
-      location.reload()
-    } catch (err) {
-      setError((err as Error).message); setBusy(false)
-    }
+    try { await connect(token); location.reload() } catch (err) { setError((err as Error).message); setBusy(false) }
   }
 
   return (
-    <main className="login">
-      <div className="login__box">
-        <div className="eyebrow">Rice Chemistry Stockroom</div>
-        <h1 className="login__title">Stockroom issues</h1>
-        {note && <p className="login__note">{note}</p>}
-        {ready ? (
-          <>
-            <p>Sign in with your Rice Google account ({config.google.domain}). You'll stay signed in on this computer.</p>
-            <button className="btn btn--primary login__google" onClick={signIn} disabled={busy}>
-              {busy && !pasting ? 'Signing in…' : 'Sign in with Google'}
-            </button>
-          </>
-        ) : (
-          <p>Rice sign-in isn't set up yet. For now, sign in with a GitHub key.</p>
-        )}
-        {pasting ? (
-          <form className="login__token" onSubmit={useToken}>
-            <label className="field">
-              GitHub key
-              <input className="input mono" type="password" autoComplete="off" value={token}
-                onChange={e => setToken(e.target.value)} placeholder="github_pat_…" />
-            </label>
-            <button className="btn" type="submit" disabled={busy || !token.trim()}>
-              {busy ? 'Checking…' : 'Sign in with key'}
-            </button>
-          </form>
-        ) : (
-          <div className="login__other">
-            <button className="link-btn" onClick={() => setPasting(true)}>Use a GitHub key instead</button>
+    <>
+      <header><h1>Chemistry Stockroom Issue Reader</h1></header>
+      <div className="login-wrap">
+        <div className="card login-card">
+          <div className="card-head"><span className="step">✓</span><h2>Sign in</h2></div>
+          <div className="card-body">
+            {note && <p className="note">{note}</p>}
+            {ready && (
+              <>
+                <p>Sign in with your Rice Google account ({config.google.domain}). You'll stay signed in on this computer.</p>
+                <button className="btn accent" onClick={signIn} disabled={busy}>{busy && !pasting ? 'Signing in…' : 'Sign in with Google'}</button>
+              </>
+            )}
+            {!ready && <p>Rice sign-in isn't set up yet. For now, sign in with a GitHub key.</p>}
+            {pasting ? (
+              <form onSubmit={useToken} style={{ marginTop: ready ? 12 : 0 }}>
+                <label htmlFor="gh-key">GitHub key</label>
+                <input id="gh-key" type="password" autoComplete="off" value={token} onChange={e => setToken(e.target.value)} placeholder="github_pat_…" />
+                <button className="btn" type="submit" disabled={busy || !token.trim()} style={{ marginTop: 8 }}>{busy ? 'Checking…' : 'Sign in with key'}</button>
+              </form>
+            ) : (
+              <button className="link-small" onClick={() => setPasting(true)}>Use a GitHub key instead</button>
+            )}
+            {error && <p className="err-msg" role="alert">{error}</p>}
           </div>
-        )}
-        {error && <p className="field__error" role="alert">{error}</p>}
+        </div>
       </div>
-    </main>
+    </>
   )
 }

@@ -3,6 +3,7 @@
 
 export interface WorkflowRun {
   id: number
+  path?: string // .github/workflows/<file>.yml
   status: string // queued, in_progress, completed…
   conclusion: string | null // success, failure, cancelled…
   created_at: string
@@ -62,6 +63,23 @@ export class GitHub {
   async runs(workflow: string, perPage = 10): Promise<WorkflowRun[]> {
     const res = await this.call('GET', `/actions/workflows/${workflow}/runs?per_page=${perPage}`)
     return ((await res.json()) as { workflow_runs: WorkflowRun[] }).workflow_runs
+  }
+
+  /** The latest runs of every workflow in the repo. */
+  async recentRuns(perPage = 10): Promise<WorkflowRun[]> {
+    const res = await this.call('GET', `/actions/runs?per_page=${perPage}`)
+    return ((await res.json()) as { workflow_runs: WorkflowRun[] }).workflow_runs
+  }
+
+  /** Names of the files in a folder on main ([] if the folder doesn't exist). */
+  async listDir(path: string): Promise<string[]> {
+    try {
+      const res = await this.call('GET', `/contents/${path}?ref=main`)
+      return ((await res.json()) as { name: string; type: string }[]).filter(f => f.type === 'file').map(f => f.name)
+    } catch (e) {
+      if (e instanceof GitHubError && e.status === 404) return []
+      throw e
+    }
   }
 
   async run(id: number): Promise<WorkflowRun> {
