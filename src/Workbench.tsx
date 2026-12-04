@@ -1,61 +1,44 @@
-// The signed-in page. Same layout, wording and styles as the desktop app (code/scripts/gui.py);
-// the difference is that each button starts a job on GitHub instead of a script on this computer.
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+// The signed-in page. Left: the four steps, each showing where things stand. Right: Review (forms waiting
+// to post), All forms, Roster and Activity. Every action runs as a job on GitHub, shown in a banner while it runs.
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react'
 import { config } from './config'
-import { parseCsv, parseRoster, rosterChanges, type Person } from './csv'
+import { parseRoster, rosterChanges, type Person } from './csv'
 import {
-  checkFor, EXTRACTIONS, isNetId, itemCodes, isWaiting, netIdFromEmail, parseRows, PREVIEW, toCsv, uploadName,
-  type Column, type Preview, type PreviewRow, type Row,
+  checkFor, EXTRACTIONS, isNetId, isWaiting, LOCATIONS, netIdFromEmail, parseRows, PREVIEW, toCsv, uploadName, withEdit,
+  type Preview, type PreviewRow, type Row,
 } from './data'
 import { encodeBase64Bytes, encodeBase64Text, GitHubError, isActive, runWorkflow, type GitHub } from './github'
 import { disconnect, signedInEmail } from './session'
+import { fmtWhen } from './time'
+import { CheckBadge, CheckIcon, InboxIcon, StatusBadge, Switch, UploadIcon, useConfirm } from './ui'
 
-type Tab = 'log' | 'sheet' | 'roster'
-type Line = { id: number; ts: string; text: string; cls: string }
-type Cells = Record<string, string>
-type TableRow = { id: string; row?: Row; cells: Cells }
+type View = 'review' | 'forms' | 'roster' | 'activity'
+type Filter = 'all' | 'Posted' | 'No Account' | 'No Fund' | 'Needs Review' | 'aside'
+type Tone = 'ok' | 'warn' | 'err'
+type Line = { id: number; ts: string; text: string; tone?: Tone | 'head' }
+type Job = { label: string; phase: 'starting' | 'queued' | 'running' }
 
-const SHEETS = ['1 Extractions', '2 Roster', '3 No Account', '4 No Fund', '5 Posted', '6 Needs Review']
-const EXTRACTION_HEADERS: Column[] = [
-  'SourcePDF', 'ScanDate', 'Location', 'Name', 'NetID', 'DryIceCode', 'DryIceQty', 'LN2Code', 'LN2Qty',
-  'Status', 'RoutedAt', 'Notes', 'IssueID', 'IssuedBy',
-]
-const EDITABLE = new Set(['Location', 'Name', 'NetID', 'DryIceCode', 'DryIceQty', 'LN2Code', 'LN2Qty', 'Notes'])
-const BADGE_MAP: Record<string, string> = {
-  'Posted': 'b-posted', 'No Account': 'b-no-account', 'No Fund': 'b-no-fund',
-  'Needs Review': 'b-needs-review', 'Duplicate': 'b-skipped', 'Skipped': 'b-skipped',
-}
-const BUCKET_LABEL: Record<PreviewRow['bucket'], string> = {
-  post: 'WOULD POST', no_account: 'No Account', no_fund: 'No Fund', review: 'Needs Review',
-}
-const POSTED_HEADERS = ['SourcePDF', 'ScanDate', 'Location', 'Name', 'CustomerID', 'AccountNbr', 'Items', 'IssueID', 'PostedAt', 'IssuedBy', 'Message']
-const WATCHER_KEY = 'stockroom:watcher'
+const AUTO_SCAN_KEY = 'stockroom:watcher'
 const NETID_KEY = 'stockroom:netid'
 const OUR_WORKFLOWS = [config.workflows.roster, config.workflows.scan, config.workflows.post]
+const STALE_DAYS = 7
+const FORMS_SHOWN = 300
 
-/** Same colouring rules as the desktop log. */
-function classify(msg: string): string {
-  const low = msg.toLowerCase()
-  if (low.includes('error') || low.includes('failed') || low.includes('exception') || low.includes('❌')) return 'err'
-  if (low.includes('warn') || low.includes('dry run') || low.includes('skipping') || low.includes('⚠')) return 'warn'
-  if (low.includes('done') || low.includes('posted') || low.includes('wrote') || low.includes('moved') || low.includes(' ok') || low.includes('✅')) return 'ok'
-  return ''
-}
-
-const itemsOf = (r: Row) => [[r.DryIceCode, r.DryIceQty], [r.LN2Code, r.LN2Qty]]
-  .filter(([c, q]) => c && Number(q) > 0).map(([c, q]) => `${c}×${q}`).join(', ')
-const tokens = (raw: string) => [...new Set((raw.match(/[A-Z]{1,5}\d{1,4}/gi) ?? []).map(t => t.toUpperCase()))]
+const qtyText = (r: Row) => [r.DryIceQty && `Dry ice ${r.DryIceQty} lb`, r.LN2Qty && `LN2 ${r.LN2Qty} L`].filter(Boolean).join(' · ')
+const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`
+const daysSince = (iso: string) => (Date.now() - Date.parse(iso)) / 86_400_000
 
 export function Workbench({ gh }: { gh: GitHub }) {
   const email = signedInEmail()
   const emailNetId = netIdFromEmail(email)
+  const [dialog, ask] = useConfirm()
 
   // ── data ───────────────────────────────────────────────────────────────
-  const [rows, setRows] = useState<Row[]>([])
+  const [rows, setRows] = useState<Row[] | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
   const [roster, setRoster] = useState<Person[]>([])
-  const [posted, setPosted] = useState<Cells[]>([])
-  const rowsRef = useRef<Row[]>([]); rowsRef.current = rows
+  const [rosterAt, setRosterAt] = useState<string | null>(null)
+  const rowsRef = useRef<Row[]>([]); rowsRef.current = rows ?? []
   const rosterRef = useRef<Person[]>([]); rosterRef.current = roster
 
   const loadRows = useCallback(async () => {
@@ -66,214 +49,206 @@ export function Workbench({ gh }: { gh: GitHub }) {
     return { list, prev }
   }, [gh])
   const loadRoster = useCallback(async () => {
-    const t = await gh.fileText('data/roster.csv')
+    const [t, runs] = await Promise.all([gh.fileText('data/roster.csv'), gh.runs(config.workflows.roster, 20)])
     const list = t ? parseRoster(t) : []
     setRoster(list)
+    setRosterAt(runs.find(r => r.conclusion === 'success')?.updated_at ?? null)
     return list
   }, [gh])
-  const loadPosted = useCallback(async () => {
-    const t = await gh.fileText('data/posted.csv')
-    const [h, ...body] = t ? parseCsv(t) : []
-    setPosted(h ? body.map(r => Object.fromEntries(h.map((k, i) => [k, r[i] ?? '']))) : [])
-  }, [gh])
-  const loadAll = useCallback(() => Promise.all([loadRows(), loadRoster(), loadPosted()]), [loadRows, loadRoster, loadPosted])
+  const loadAll = useCallback(() => Promise.all([loadRows(), loadRoster()]), [loadRows, loadRoster])
 
-  // ── log ────────────────────────────────────────────────────────────────
+  // ── activity log & banner ──────────────────────────────────────────────
   const [lines, setLines] = useState<Line[]>([])
   const nextId = useRef(0)
-  const logRef = useRef<HTMLDivElement>(null)
-  const log = useCallback((text: string, cls?: string) => {
-    const ts = new Date().toLocaleTimeString('en-US', { hour12: false })
-    setLines(l => [...l, { id: nextId.current++, ts, text, cls: cls ?? classify(text) }])
+  const log = useCallback((text: string, tone?: Line['tone']) => {
+    const ts = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+    setLines(l => [...l, { id: nextId.current++, ts, text, tone }])
   }, [])
-  useEffect(() => { logRef.current?.scrollTo(0, logRef.current.scrollHeight) }, [lines])
+  const [notice, setNotice] = useState<{ tone: Tone; text: ReactNode } | null>(null)
 
-  // ── jobs and status bar ────────────────────────────────────────────────
-  const [running, setRunning] = useState<string | null>(null)
-  const runningRef = useRef<string | null>(null)
+  // ── jobs, queue, polling ───────────────────────────────────────────────
+  const [job, setJob] = useState<Job | null>(null)
+  const jobRef = useRef<Job | null>(null)
   const [othersActive, setOthersActive] = useState(false)
-  const [queue, setQueue] = useState(0)
-  const [watcher, setWatcherState] = useState(() => localStorage.getItem(WATCHER_KEY) === 'on')
-  const busy = running !== null || othersActive
+  const [queue, setQueue] = useState<string[]>([])
+  const [autoScan, setAutoScanState] = useState(() => localStorage.getItem(AUTO_SCAN_KEY) === 'on')
+  const busy = job !== null || othersActive
   const wasActive = useRef(false)
 
   const poll = useCallback(async () => {
     try {
       const [files, runs] = await Promise.all([gh.listDir('incoming'), gh.recentRuns(10)])
-      setQueue(files.filter(f => f.toLowerCase().endsWith('.pdf')).length)
+      setQueue(files.filter(f => f.toLowerCase().endsWith('.pdf')))
       const active = runs.some(r => isActive(r) && OUR_WORKFLOWS.some(w => r.path?.endsWith(w)))
-      // Someone else's job just finished: show its results.
-      if (wasActive.current && !active && !runningRef.current) loadAll().catch(() => {})
+      if (wasActive.current && !active && !jobRef.current) loadAll().catch(() => {}) // someone else's job finished
       wasActive.current = active
-      setOthersActive(active && !runningRef.current)
-    } catch { /* try again next time */ }
+      setOthersActive(active && !jobRef.current)
+    } catch { /* next time */ }
   }, [gh, loadAll])
 
   useEffect(() => {
-    loadAll().catch(e => log(`Failed to load data from GitHub: ${(e as Error).message}`, 'err'))
+    loadAll().catch(e => setNotice({ tone: 'err', text: `Couldn't load data from GitHub: ${(e as Error).message}` }))
     poll()
     const t = setInterval(() => { if (document.visibilityState === 'visible') poll() }, 15000)
     return () => clearInterval(t)
-  }, [loadAll, poll, log])
+  }, [loadAll, poll])
 
-  /** Starts a workflow and follows it, logging as it goes. Returns true if it succeeded. */
-  async function job(label: string, workflow: string, inputs?: Record<string, string>): Promise<boolean> {
-    log(`--- ${label} ---`)
-    setRunning(label); runningRef.current = label
-    let last = ''
+  /** Starts a workflow on GitHub and follows it. Returns true if it succeeded. */
+  async function runJob(label: string, workflow: string, inputs?: Record<string, string>): Promise<boolean> {
+    setNotice(null)
+    log(label, 'head')
+    const set = (j: Job | null) => { jobRef.current = j; setJob(j) }
+    set({ label, phase: 'starting' })
     try {
       const run = await runWorkflow(gh, workflow, r => {
-        if (r.status === last) return
-        last = r.status
-        if (r.status === 'queued' || r.status === 'waiting' || r.status === 'pending') log('  Waiting for GitHub to start the job...')
-        else if (r.status === 'in_progress') log('  Running on GitHub...')
+        set({ label, phase: r.status === 'in_progress' ? 'running' : 'queued' })
       }, { inputs })
       if (run.conclusion === 'success') return true
-      log(`${label} failed (${run.conclusion ?? 'took too long'}). Details: ${run.html_url}`, 'err')
+      log(`Didn't finish (${run.conclusion ?? 'took too long'}). Details: ${run.html_url}`, 'err')
+      setNotice({ tone: 'err', text: <>{label} didn't finish. Anything it completed is saved. <a href={run.html_url} target="_blank" rel="noreferrer">Details on GitHub</a></> })
       return false
     } catch (e) {
-      log(`Failed to launch ${label}: ${(e as Error).message}`, 'err')
+      log(`Couldn't start: ${(e as Error).message}`, 'err')
+      setNotice({ tone: 'err', text: `${label} couldn't start: ${(e as Error).message}` })
       return false
     } finally {
-      setRunning(null); runningRef.current = null
+      set(null)
       poll()
     }
   }
-  const blocked = () => {
-    if (!busy) return false
-    alert('A job is already running on GitHub. Wait for it to finish.')
-    return true
-  }
 
-  // ── 1. account ─────────────────────────────────────────────────────────
-  const [acctOpen, setAcctOpen] = useState(true)
-  const [issuedBy, setIssuedByState] = useState(() => emailNetId || localStorage.getItem(NETID_KEY) || '')
-  const setIssuedBy = (v: string) => { setIssuedByState(v); try { localStorage.setItem(NETID_KEY, v) } catch { /* ignore */ } }
-  const logOut = () => { if (confirm('Log out on this computer?')) { disconnect(); location.reload() } }
-
-  // ── 2. build roster ────────────────────────────────────────────────────
-  async function buildRoster() {
-    if (blocked()) return
+  // ── step 1: roster ─────────────────────────────────────────────────────
+  async function refreshRoster() {
     const before = rosterRef.current
-    if (!(await job('Build Roster', config.workflows.roster))) return
+    if (!(await runJob('Refreshing the roster', config.workflows.roster))) return
     const after = await loadRoster()
     const c = rosterChanges(before, after)
-    log(`Wrote ${after.length} rows to '2 Roster'`)
-    log(`   ${after.filter(p => p.fund).length} have a fund, ${after.filter(p => !p.fund).length} do not (will route to Tab 4 if posted)`)
-    if (before.length) log(`   Since last time: ${c.added} added, ${c.removed} removed, ${c.fundChanged} fund changes`)
-    log('Build Roster done.')
+    const parts = [c.added && `${c.added} added`, c.removed && `${c.removed} removed`, c.fundChanged && plural(c.fundChanged, 'fund change')].filter(Boolean)
+    const msg = `Roster refreshed: ${after.length} people, ${after.filter(p => p.fund).length} with a fund.` + (before.length ? ` ${parts.length ? parts.join(', ') : 'No changes'} since last time.` : '')
+    log(msg, 'ok'); setNotice({ tone: 'ok', text: msg })
   }
 
-  // ── 3. scan ────────────────────────────────────────────────────────────
+  // ── step 2: scan ───────────────────────────────────────────────────────
   const [dragOver, setDragOver] = useState(false)
+  const [uploading, setUploading] = useState<string | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
-  const [pdfFilter, setPdfFilter] = useState('')
-  const [sheet, setSheet] = useState(SHEETS[0])
 
   async function scan() {
-    if (blocked()) return
+    const queued = (await gh.listDir('incoming')).filter(n => n.toLowerCase().endsWith('.pdf'))
+    if (!queued.length) return
     const beforeIds = new Set(rowsRef.current.map(r => r.RowID))
-    const queued = await gh.listDir('incoming').then(f => f.filter(n => n.toLowerCase().endsWith('.pdf')))
-    if (!queued.length) { log('Queue is empty. Drop a PDF first.', 'warn'); return }
-    const ok = await job('Scan', config.workflows.scan)
+    const ok = await runJob(`Scanning ${plural(queued.length, 'PDF')}`, config.workflows.scan)
     const { list } = await loadRows()
     const added = list.filter(r => !beforeIds.has(r.RowID))
-    const byPdf = new Map<string, Row[]>()
-    for (const r of added) byPdf.set(r.SourcePDF, [...(byPdf.get(r.SourcePDF) ?? []), r])
-    for (const [pdf, forms] of byPdf) {
-      log(`  Scanning ${pdf}...`)
-      log(`    Found ${forms.length} form(s).`)
-      for (const f of forms) log(`    Extracted: {Location: ${f.Location}, Name: ${f.Name}, NetID: ${f.NetID}, DryIceQty: ${f.DryIceQty || '-'}, LN2Qty: ${f.LN2Qty || '-'}}`)
-      log(`    Written ${forms.length} row(s) to Tab 1.`)
-      log(`    Moved to completed/${pdf}`)
+    const pdfs = new Set(added.map(r => r.SourcePDF))
+    for (const pdf of pdfs) {
+      const forms = added.filter(r => r.SourcePDF === pdf)
+      log(`${pdf}: ${plural(forms.length, 'form')} read`)
+      for (const f of forms) log(`   ${f.Name || '(no name)'}  ${f.NetID}  ${f.Location}  ${qtyText(f) || 'no quantity'}`)
     }
     const left = (await gh.listDir('incoming')).filter(n => n.toLowerCase().endsWith('.pdf'))
-    const skipped = queued.filter(n => !byPdf.has(n) && !left.includes(n))
-    if (skipped.length) log(`  Skipped ${skipped.length} PDF(s): same file as one already scanned. Moved to duplicates/.`, 'warn')
-    if (left.length) log(`  ⚠ ${left.length} PDF(s) couldn't be read and are still in the queue.`)
-    if (ok) log('Scan done.')
-    const latest = [...byPdf.keys()].at(-1)
-    if (latest) { setSheet(SHEETS[0]); setPdfFilter(latest) }
+    const skipped = queued.filter(n => !pdfs.has(n) && !left.includes(n)).length
+    if (skipped) log(`${plural(skipped, 'PDF')} skipped: already scanned before.`, 'warn')
+    if (left.length) log(`${plural(left.length, 'PDF')} couldn't be read and ${left.length === 1 ? 'is' : 'are'} still in the queue.`, 'err')
+    if (ok) {
+      const msg = added.length
+        ? `Added ${plural(added.length, 'form')} from ${plural(pdfs.size, 'PDF')}. Look them over, then run the dry run.`
+        : skipped ? 'No new forms: those PDFs were already scanned.' : 'No forms found.'
+      log(msg, added.length ? 'ok' : 'warn')
+      setNotice({ tone: added.length ? 'ok' : 'warn', text: msg })
+      if (added.length) setView('review')
+    }
     poll()
   }
 
   async function uploadFiles(files: FileList | File[] | null) {
-    const pdfs = Array.from(files ?? []).filter(f => f.name.toLowerCase().endsWith('.pdf'))
-    if (!pdfs.length) return
-    let n = 0
-    for (const f of pdfs) {
-      if (f.size > 25 * 1024 * 1024) { log(`  ${f.name} is over 25 MB; split it and try again.`, 'err'); continue }
-      const name = uploadName(f.name)
-      try {
-        await gh.putFile(`incoming/${name}`, encodeBase64Bytes(new Uint8Array(await f.arrayBuffer())), 'Upload a scan from the page')
-        log(`  Queued ${f.name} -> incoming/${name}`)
-        n++
-      } catch (e) { log(`  Upload of ${f.name} failed: ${(e as Error).message}`, 'err') }
-    }
+    const all = Array.from(files ?? [])
+    const pdfs = all.filter(f => f.name.toLowerCase().endsWith('.pdf'))
     if (fileInput.current) fileInput.current.value = ''
+    if (pdfs.length < all.length) setNotice({ tone: 'warn', text: 'Only PDF files can be scanned; the others were left out.' })
+    let n = 0
+    for (const [i, f] of pdfs.entries()) {
+      if (f.size > 25 * 1024 * 1024) { setNotice({ tone: 'err', text: `${f.name} is over 25 MB. Split it and try again.` }); continue }
+      setUploading(`Uploading ${pdfs.length > 1 ? `${i + 1} of ${pdfs.length}` : f.name}…`)
+      try {
+        await gh.putFile(`incoming/${uploadName(f.name)}`, encodeBase64Bytes(new Uint8Array(await f.arrayBuffer())), 'Upload a scan from the page')
+        log(`Uploaded ${f.name}`)
+        n++
+      } catch (e) {
+        setNotice({ tone: 'err', text: `Upload of ${f.name} failed: ${(e as Error).message}` })
+      }
+    }
+    setUploading(null)
     await poll()
-    if (n && watcher && !runningRef.current) scan()
+    if (n && autoScan && !jobRef.current) scan()
   }
 
-  function toggleWatcher() {
-    const on = !watcher
-    setWatcherState(on)
-    try { localStorage.setItem(WATCHER_KEY, on ? 'on' : 'off') } catch { /* ignore */ }
-    log(on ? 'Watcher started — PDFs you drop are scanned on GitHub right away.' : 'Watcher stopped.')
-    if (on && queue > 0 && !busy) scan()
+  function setAutoScan(on: boolean) {
+    setAutoScanState(on)
+    try { localStorage.setItem(AUTO_SCAN_KEY, on ? 'on' : 'off') } catch { /* ignore */ }
+    if (on && queue.length && !busy) scan()
   }
 
-  // ── 4. dry run / 5. post ───────────────────────────────────────────────
-  function logPreview(list: Row[], prev: Preview | null) {
-    const counts = { post: 0, no_account: 0, no_fund: 0, review: 0 }
+  // ── step 3 & 4: dry run, post ──────────────────────────────────────────
+  const waiting = useMemo(() => (rows ?? []).filter(isWaiting), [rows])
+  const checks = useMemo(() => waiting.map(r => checkFor(preview, r)), [waiting, preview])
+  const unchecked = checks.filter(c => !c).length
+  const willPost = checks.filter(c => c?.bucket === 'post').length
+  const wontPost = waiting.length - willPost - unchecked
+
+  const [issuedBy, setIssuedByState] = useState(() => emailNetId || localStorage.getItem(NETID_KEY) || '')
+  const setIssuedBy = (v: string) => { setIssuedByState(v); try { localStorage.setItem(NETID_KEY, v) } catch { /* ignore */ } }
+
+  async function dryRun() {
+    if (!(await runJob('Dry run', config.workflows.post, { mode: 'check', issued_by: '' }))) return
+    const { list, prev } = await loadRows()
+    const counts: Record<PreviewRow['bucket'], number> = { post: 0, no_account: 0, no_fund: 0, review: 0 }
+    const label: Record<PreviewRow['bucket'], string> = { post: 'Will post', no_account: 'No account', no_fund: 'No fund', review: 'Needs review' }
     for (const r of list.filter(isWaiting)) {
       const c = checkFor(prev, r)
       if (!c) continue
       counts[c.bucket]++
-      const who = c.bucket === 'post' ? c.customerId : (r.NetID || '?')
-      const fund = c.bucket === 'post' ? `  fund ${c.fund}` : ''
-      const why = c.reason ? `  (${c.reason})` : ''
-      log(`  ${BUCKET_LABEL[c.bucket].padEnd(12)} ${r.Name} [${who}]  ${c.items || itemsOf(r)}${fund}${why}`, c.bucket === 'post' ? '' : 'warn')
+      log(`   ${label[c.bucket]}: ${r.Name || '(no name)'} [${r.NetID}]  ${c.bucket === 'post' ? `fund ${c.fund}` : c.reason}`, c.bucket === 'post' ? undefined : 'warn')
     }
-    log(`Dry run done. Would post ${counts.post}, No Account ${counts.no_account}, No Fund ${counts.no_fund}, `
-      + `Needs Review ${counts.review}. Nothing was written to the spreadsheet.`)
-  }
-
-  async function dryRun() {
-    if (blocked()) return
-    if (!rowsRef.current.some(isWaiting)) { log('No pending rows in Tab 1. Nothing to do.'); return }
-    if (!(await job('Dry Run', config.workflows.post, { mode: 'check', issued_by: '' }))) return
-    const { list, prev } = await loadRows()
-    logPreview(list, prev)
+    const other = counts.no_account + counts.no_fund + counts.review
+    const why = [counts.no_account && `${counts.no_account} no account`, counts.no_fund && `${counts.no_fund} no fund`, counts.review && `${counts.review} need review`].filter(Boolean).join(', ')
+    const msg = `Dry run done: ${counts.post} will post${other ? `, ${other} won't (${why})` : ''}. Nothing was posted.`
+    log(msg, 'ok'); setNotice({ tone: other ? 'warn' : 'ok', text: msg }); setView('review')
   }
 
   async function postIssues() {
-    if (blocked()) return
-    const waiting = rowsRef.current.filter(isWaiting)
-    if (!waiting.length) { log('No pending rows in Tab 1. Nothing to do.'); return }
-    if (!isNetId(issuedBy)) { alert('Enter your NetID under "Posting as" in step 1 first.'); setAcctOpen(true); return }
-    const unchecked = waiting.filter(r => !checkFor(preview, r)).length
-    if (unchecked) {
-      alert(`Run Dry Run first.\n\n${unchecked} pending row(s) haven't been checked since they were scanned or edited.`)
-      return
-    }
-    const willPost = waiting.filter(r => checkFor(preview, r)?.bucket === 'post').length
-    if (!confirm(`This will POST ${willPost} issue(s) to Llumin as ${issuedBy.toUpperCase()}.\n\n`
-      + `The Dry Run results are in the Log.\n\nProceed?`)) return
+    const who = issuedBy.toUpperCase()
+    const okGo = willPost === 0
+      ? await ask({
+          title: 'None of these can be posted',
+          confirm: `Move ${plural(wontPost, 'form')}`,
+          body: <p>Move the {plural(wontPost, 'form')} to All forms with the reason each wasn't posted? Fix the cause there, then send them back.</p>,
+        })
+      : await ask({
+          title: `Post ${plural(willPost, 'issue')} to Llumin?`,
+          danger: true,
+          confirm: `Post ${plural(willPost, 'issue')}`,
+          body: <>
+            <p>They'll be recorded as issued by <strong className="mono">{who}</strong>. Posted issues can only be undone in Llumin.</p>
+            {wontPost > 0 && <p className="muted">The other {plural(wontPost, 'form')} will move to All forms with the reason they weren't posted.</p>}
+          </>,
+        })
+    if (!okGo) return
     const ids = new Set(waiting.map(r => r.RowID))
-    await job('Post Issues', config.workflows.post, { mode: 'post', issued_by: issuedBy.toUpperCase() })
-    // Show what happened even if the job stopped partway; each post is saved as it happens.
+    await runJob(willPost ? `Posting ${plural(willPost, 'issue')}` : 'Moving forms to All forms', config.workflows.post, { mode: 'post', issued_by: who })
+    // Each post is saved as Llumin accepts it, so show results even if the job stopped partway.
     const { list } = await loadRows()
-    await loadPosted()
     const done = list.filter(r => ids.has(r.RowID))
     for (const r of done) {
-      if (r.Status === 'Posted') log(`Posted ${r.NetID} -> Issue ${r.IssueID}`)
-      else if (r.Status) log(`  ${r.Status}: ${r.Name} [${r.NetID}]  (${r.Notes})`, 'warn')
+      if (r.Status === 'Posted') log(`   Posted ${r.Name} [${r.NetID}] → issue ${r.IssueID}`, 'ok')
+      else if (r.Status) log(`   ${r.Status}: ${r.Name} [${r.NetID}]  ${r.Notes}`, 'warn')
     }
-    const n = (s: string) => done.filter(r => r.Status === s).length
-    log(`Done.  Tab 3: +${n('No Account')}  Tab 4: +${n('No Fund')}  Tab 5: +${n('Posted')}  Tab 6: +${n('Needs Review')}`)
-    const still = done.filter(isWaiting).length
-    if (still) log(`⚠ ${still} row(s) were not processed and are still pending.`)
+    const posted = done.filter(r => r.Status === 'Posted').length
+    const problems = done.filter(r => r.Status && r.Status !== 'Posted').length
+    const left = done.filter(isWaiting).length
+    const msg = (willPost ? `Posted ${plural(posted, 'issue')} as ${who}.` : 'Moved to All forms.') + (problems ? ` ${problems} need attention.` : '') + (left ? ` ${left} weren't processed and are still waiting.` : '')
+    log(msg, posted ? 'ok' : 'warn'); setNotice({ tone: problems || left ? 'warn' : 'ok', text: msg })
+    if (problems) { setView('forms'); setFilter(needsFilter(done)) }
   }
 
   // ── saving edits ───────────────────────────────────────────────────────
@@ -281,277 +256,368 @@ export function Workbench({ gh }: { gh: GitHub }) {
     try {
       const f = await gh.file(EXTRACTIONS)
       const next = (f ? parseRows(f.text) : []).map(r => (r.RowID === id ? change(r) : r))
-      await gh.putFile(EXTRACTIONS, encodeBase64Text(toCsv(next)), 'Edit Tab 1 from the page', f?.sha)
+      await gh.putFile(EXTRACTIONS, encodeBase64Text(toCsv(next)), 'Edit a form from the page', f?.sha)
       setRows(next)
       return true
     } catch (e) {
-      alert(e instanceof GitHubError && e.status === 409
-        ? 'Someone else changed the spreadsheet at the same moment. It has been reloaded; make your change again.'
-        : `Save failed: ${(e as Error).message}`)
+      setNotice({ tone: 'err', text: e instanceof GitHubError && e.status === 409
+        ? 'Someone else changed the list at the same moment. It was reloaded; make your change again.'
+        : `Couldn't save: ${(e as Error).message}` })
       await loadRows().catch(() => {})
       return false
     }
   }
-
-  // ── tabs ───────────────────────────────────────────────────────────────
-  const [tab, setTab] = useState<Tab>('log')
-  function switchTab(t: Tab) {
-    setTab(t)
-    if (t === 'sheet') loadAll().catch(() => {})
-    if (t === 'roster') loadRoster().catch(() => {})
+  async function skip(r: Row) {
+    if (await ask({ title: 'Skip this form?', confirm: 'Skip', body: <p>{r.Name || 'This form'} won't be posted. You can bring it back from All forms → Set aside.</p> }))
+      saveRow(r.RowID, x => ({ ...x, Status: 'Skipped', RoutedAt: '', Notes: `Skipped on the page${issuedBy ? ` by ${issuedBy}` : ''}` }))
+  }
+  async function requeue(r: Row) {
+    if (await ask({ title: 'Send back to Review?', confirm: 'Send back', body: <p>{r.Name || 'This form'} goes back to Review, and the next dry run and post will include it.</p> }))
+      saveRow(r.RowID, x => ({ ...x, Status: '', RoutedAt: '', Notes: '' }))
+  }
+  async function logOut() {
+    if (await ask({ title: 'Log out?', confirm: 'Log out', body: <p>You can sign in again any time.</p> })) { disconnect(); location.reload() }
   }
 
-  const fundIds = useMemo(() => new Set(roster.filter(p => p.fund).map(p => p.id.toUpperCase())), [roster])
-  const table = useMemo((): { headers: string[]; rows: TableRow[] } => {
-    const byStatus = (s: string) => rows.filter(r => r.Status === s)
-    const derived = (list: Row[]): TableRow[] => list.map(r => ({ id: r.RowID, cells: {
-      SourcePDF: r.SourcePDF, ScanDate: r.ScanDate, Location: r.Location, Name: r.Name,
-      CustomerID: r.NetID, Items: itemsOf(r), Reason: r.Notes,
-    } }))
-    let t: { headers: string[]; rows: TableRow[] }
-    switch (sheet) {
-      case '2 Roster':
-        t = { headers: ['CustomerID', 'Name', 'Email', 'Building', 'AccountNbr'], rows: roster.map(p => ({ id: p.id, cells: { CustomerID: p.id, Name: p.name, Email: p.email, Building: p.building, AccountNbr: p.fund } })) }
-        break
-      case '3 No Account':
-      case '4 No Fund':
-        t = { headers: ['SourcePDF', 'ScanDate', 'Location', 'Name', 'CustomerID', 'Items', 'Reason'], rows: derived(byStatus(sheet.slice(2))) }
-        break
-      case '5 Posted':
-        t = { headers: POSTED_HEADERS, rows: posted.map((p, i) => ({ id: `${p.RowID || ''}-${i}`, cells: p })) }
-        break
-      case '6 Needs Review':
-        t = {
-          headers: ['SourcePDF', 'ScanDate', 'Location', 'Name', 'RawNetID', 'Candidates', 'ValidCandidates', 'Items', 'Reason'],
-          rows: byStatus('Needs Review').map(r => ({ id: r.RowID, cells: {
-            SourcePDF: r.SourcePDF, ScanDate: r.ScanDate, Location: r.Location, Name: r.Name, RawNetID: r.NetID,
-            Candidates: tokens(r.NetID).join(', '), ValidCandidates: tokens(r.NetID).filter(c => fundIds.has(c)).join(', '),
-            Items: itemsOf(r), Reason: r.Notes,
-          } })),
-        }
-        break
-      default:
-        t = { headers: EXTRACTION_HEADERS, rows: rows.map(r => ({ id: r.RowID, row: r, cells: r })) }
-    }
-    if (pdfFilter && t.headers.includes('SourcePDF')) t = { ...t, rows: t.rows.filter(r => r.cells.SourcePDF === pdfFilter) }
-    return t
-  }, [sheet, rows, roster, posted, pdfFilter, fundIds])
-
+  // ── views ──────────────────────────────────────────────────────────────
+  const [view, setView] = useState<View>('review')
+  const [filter, setFilter] = useState<Filter>('all')
+  const [pdf, setPdf] = useState('')
+  const [q, setQ] = useState('')
   const [rosterQ, setRosterQ] = useState('')
-  const rosterShown = useMemo(() => {
-    const q = rosterQ.toLowerCase()
-    return q ? roster.filter(p => [p.id, p.name, p.email, p.building, p.fund].some(v => v.toLowerCase().includes(q))) : roster
-  }, [roster, rosterQ])
+  const done = useMemo(() => (rows ?? []).filter(r => !isWaiting(r)), [rows])
 
-  const onDrop = (e: DragEvent) => { e.preventDefault(); setDragOver(false); uploadFiles(e.dataTransfer.files) }
+  const rosterAge = rosterAt ? daysSince(rosterAt) : Infinity
+  const jobText = job
+    ? `${job.label}${job.phase === 'queued' ? ' — waiting for GitHub to start it' : job.phase === 'starting' ? '…' : ' on GitHub…'}`
+    : othersActive ? 'Someone else is running a job on GitHub. The buttons come back when it finishes.' : ''
 
   return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <img src={`${import.meta.env.BASE_URL}favicon.png`} alt="" />
+          <span className="brand__name">Stockroom Issue Reader</span>
+          <span className="brand__sub">Rice Chemistry</span>
+        </div>
+        <div className="topbar__right">
+          <span className="topbar__user">{email ?? 'Signed in with a GitHub key'}</span>
+          <button className="btn btn--ghost" onClick={logOut}>Log out</button>
+        </div>
+      </header>
+
+      <div className="layout">
+        {/* ── steps ── */}
+        <aside className="rail">
+          <div className="rail__title">Workflow</div>
+
+          <Step n={1} title="Roster" done={rosterAge < STALE_DAYS}>
+            <Status tone={!roster.length || rosterAge >= STALE_DAYS ? 'warn' : 'ok'}>
+              {!roster.length ? 'No roster yet. Refresh it before posting.'
+                : <>{roster.length.toLocaleString()} people{rosterAt && <>, updated {fmtWhen(rosterAt)}</>}
+                  {rosterAge >= STALE_DAYS && <>. Over a week old: refresh before posting.</>}</>}
+            </Status>
+            <button className="btn btn--block" onClick={refreshRoster} disabled={busy}>Refresh roster</button>
+          </Step>
+
+          <Step n={2} title="Scan forms" done={false}>
+            <div className={`drop${dragOver ? ' drop--over' : ''}`} role="button" tabIndex={0}
+              onClick={() => fileInput.current?.click()} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') fileInput.current?.click() }}
+              onDragOver={e => { e.preventDefault(); setDragOver(true) }} onDragLeave={() => setDragOver(false)}
+              onDrop={(e: DragEvent) => { e.preventDefault(); setDragOver(false); uploadFiles(e.dataTransfer.files) }}>
+              <UploadIcon />
+              {uploading ?? <><strong>Drop PDFs here</strong> or click to choose</>}
+            </div>
+            <input ref={fileInput} type="file" accept=".pdf,application/pdf" multiple className="sr-only" onChange={e => uploadFiles(e.target.files)} />
+            <Switch checked={autoScan} onChange={setAutoScan}>Scan as soon as they're uploaded</Switch>
+            {queue.length > 0 && (
+              <>
+                <Status tone="warn">{plural(queue.length, 'PDF')} waiting to be scanned.</Status>
+                {!autoScan && <button className="btn btn--block btn--primary" onClick={scan} disabled={busy}>Scan {plural(queue.length, 'PDF')}</button>}
+              </>
+            )}
+          </Step>
+
+          <Step n={3} title="Dry run" done={waiting.length > 0 && unchecked === 0}>
+            <Status tone={!waiting.length ? undefined : unchecked ? 'warn' : 'ok'}>
+              {!waiting.length ? 'Nothing waiting.'
+                : unchecked ? `${plural(unchecked, 'form')} not checked yet${unchecked < waiting.length ? ' (new or edited)' : ''}.`
+                : `All ${plural(waiting.length, 'form')} checked. A dry run never posts.`}
+            </Status>
+            <button className="btn btn--block" onClick={dryRun} disabled={busy || !waiting.length}>Run dry run</button>
+          </Step>
+
+          <Step n={4} title="Post to Llumin" done={false}>
+            <Status tone={!waiting.length || unchecked ? undefined : willPost ? 'ok' : 'warn'}>
+              {!waiting.length ? 'Nothing to post.'
+                : unchecked ? 'Run the dry run first.'
+                : `${willPost} will post${wontPost ? `, ${wontPost} won't` : ''}.`}
+            </Status>
+            <div className="netid">
+              Posting as
+              {emailNetId ? <strong>{emailNetId}</strong>
+                : <input className="input" value={issuedBy} placeholder="NetID" aria-label="Your NetID" onChange={e => setIssuedBy(e.target.value.trim().toUpperCase())} />}
+              {issuedBy && !isNetId(issuedBy) && <span className="log__text--err">Not a NetID</span>}
+            </div>
+            <button className="btn btn--block btn--primary" onClick={postIssues}
+              disabled={busy || !waiting.length || unchecked > 0 || !isNetId(issuedBy)}>
+              {!waiting.length || unchecked ? 'Post issues' : willPost ? `Post ${plural(willPost, 'issue')}` : `Move ${plural(wontPost, 'form')} to All forms`}
+            </button>
+          </Step>
+        </aside>
+
+        {/* ── views ── */}
+        <section className="main">
+          {jobText && <div className="banner banner--job"><span className="spinner" />{jobText}</div>}
+          {notice && (
+            <div className={`banner banner--${notice.tone}`} role="status">
+              <span>{notice.text}</span>
+              <button className="banner__close" aria-label="Dismiss" onClick={() => setNotice(null)}>×</button>
+            </div>
+          )}
+
+          <nav className="tabs" role="tablist">
+            <Tab on={view === 'review'} onClick={() => setView('review')} count={waiting.length}>Review</Tab>
+            <Tab on={view === 'forms'} onClick={() => setView('forms')} count={done.length}>All forms</Tab>
+            <Tab on={view === 'roster'} onClick={() => setView('roster')}>Roster</Tab>
+            <Tab on={view === 'activity'} onClick={() => setView('activity')}>Activity</Tab>
+          </nav>
+
+          <div className="view">
+            {rows === null ? <p className="hint">Loading…</p>
+              : view === 'review' ? <Review rows={waiting} checks={checks} busy={busy} onSave={saveRow} onSkip={skip} />
+              : view === 'forms' ? <AllForms rows={done} filter={filter} setFilter={setFilter} pdf={pdf} setPdf={setPdf} q={q} setQ={setQ} busy={busy} onRequeue={requeue} />
+              : view === 'roster' ? <RosterView people={roster} q={rosterQ} setQ={setRosterQ} />
+              : <Activity lines={lines} onClear={() => setLines([])} />}
+          </div>
+        </section>
+      </div>
+      {dialog}
+    </div>
+  )
+}
+
+function needsFilter(rows: Row[]): Filter {
+  for (const s of ['No Account', 'No Fund', 'Needs Review'] as const) if (rows.some(r => r.Status === s)) return s
+  return 'all'
+}
+
+// ── small layout pieces ────────────────────────────────────────────────────
+function Step({ n, title, done, children }: { n: number; title: string; done: boolean; children: ReactNode }) {
+  return (
+    <div className={`step${done ? ' step--done' : ''}`}>
+      <div className="step__head">
+        <span className="step__num">{done ? <CheckIcon /> : n}</span>
+        <span className="step__title">{title}</span>
+      </div>
+      {children}
+    </div>
+  )
+}
+function Status({ tone, children }: { tone?: 'ok' | 'warn' | 'bad'; children: ReactNode }) {
+  return <div className="step__status"><span className={`dot${tone ? ` dot--${tone}` : ''}`} /><span>{children}</span></div>
+}
+function Tab({ on, onClick, count, children }: { on: boolean; onClick: () => void; count?: number; children: ReactNode }) {
+  return (
+    <button role="tab" aria-selected={on} className={`tab${on ? ' tab--on' : ''}`} onClick={onClick}>
+      {children}{count !== undefined && <span className="count">{count}</span>}
+    </button>
+  )
+}
+function Empty({ title, children }: { title: string; children?: ReactNode }) {
+  return <div className="empty"><InboxIcon /><div className="empty__title">{title}</div>{children && <div>{children}</div>}</div>
+}
+
+// ── Review: forms waiting to post, editable ──────────────────────────────
+function Review({ rows, checks, busy, onSave, onSkip }: {
+  rows: Row[]; checks: (PreviewRow | null)[]; busy: boolean
+  onSave: (id: string, change: (r: Row) => Row) => Promise<boolean>; onSkip: (r: Row) => void
+}) {
+  if (!rows.length) return <Empty title="Nothing to review">Scanned forms show up here. Drop PDFs in step 2 to start.</Empty>
+  const save = (r: Row, k: 'Name' | 'NetID' | 'Location' | 'DryIceQty' | 'LN2Qty') => (v: string) => onSave(r.RowID, x => withEdit(x, { [k]: v }))
+  return (
     <>
-      <header><h1>Chemistry Stockroom Issue Reader</h1></header>
-      <main>
-        {/* LEFT PANEL */}
-        <div className="left">
-          <div className="card">
-            <div className="card-head toggle" onClick={() => setAcctOpen(o => !o)}>
-              <span className="step">1</span>
-              <h2>Account</h2>
-              <span className="chevron">{acctOpen ? '▲' : '▼'}</span>
-            </div>
-            <div className={`card-body${acctOpen ? '' : ' hidden'}`}>
-              <label>Signed in as</label>
-              <div className="acct-line">{email ?? 'GitHub key'}</div>
-              <label>Posting as (NetID)</label>
-              <input type="text" value={issuedBy} readOnly={!!emailNetId} placeholder="e.g. ab12"
-                onChange={e => setIssuedBy(e.target.value.trim().toUpperCase())} />
-              <div className="acct-row"><button className="small-btn" onClick={logOut}>Log out</button></div>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-head"><span className="step">2</span><h2>Build Roster</h2></div>
-            <div className="card-body">
-              <button className="btn accent" onClick={buildRoster} disabled={busy}>Build Roster</button>
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-head"><span className="step">3</span><h2>Scan</h2></div>
-            <div className="card-body">
-              <div id="drop-zone" className={dragOver ? 'drag-over' : ''} onClick={() => fileInput.current?.click()}
-                onDragOver={e => { e.preventDefault(); setDragOver(true) }} onDragLeave={() => setDragOver(false)} onDrop={onDrop}>
-                <div className="drop-arrow">↓</div>
-                Drop PDF here<br />or click to browse
-              </div>
-              <input ref={fileInput} type="file" accept=".pdf" multiple style={{ display: 'none' }} onChange={e => uploadFiles(e.target.files)} />
-              <button className={`btn ${watcher ? 'red' : 'green'}`} onClick={toggleWatcher} style={{ marginTop: 7 }}>
-                {watcher ? 'Stop Watcher' : 'Start Watcher'}
-              </button>
-              {!watcher && queue > 0 && (
-                <button className="btn" onClick={scan} disabled={busy}>Scan {queue} queued PDF{queue === 1 ? '' : 's'}</button>
-              )}
-            </div>
-          </div>
-
-          <div className="card">
-            <div className="card-head"><span className="step">4</span><h2>Dry Run</h2></div>
-            <div className="card-body"><button className="btn amber" onClick={dryRun} disabled={busy}>Dry Run</button></div>
-          </div>
-
-          <div className="card">
-            <div className="card-head"><span className="step">5</span><h2>Post Issues</h2></div>
-            <div className="card-body"><button className="btn red" onClick={postIssues} disabled={busy}>Post Issues</button></div>
-          </div>
-        </div>
-
-        {/* RIGHT PANEL */}
-        <div className="right">
-          <div className="tabs">
-            <button className={`tab-btn${tab === 'log' ? ' active' : ''}`} onClick={() => switchTab('log')}>Log</button>
-            <button className={`tab-btn${tab === 'sheet' ? ' active' : ''}`} onClick={() => switchTab('sheet')}>Spreadsheet</button>
-            <button className={`tab-btn${tab === 'roster' ? ' active' : ''}`} onClick={() => switchTab('roster')}>Roster</button>
-          </div>
-
-          <div className={`tab-panel${tab === 'log' ? ' active' : ''}`}>
-            <div className="log-bar">
-              <span>Activity Log</span>
-              <button className="small-btn" onClick={() => setLines([])}>Clear</button>
-            </div>
-            <div id="log" ref={logRef}>
-              {lines.map(l => (
-                <span key={l.id}><span className="ts">{l.ts} </span><span className={l.cls}>{linkify(l.text)}</span>{'\n'}</span>
-              ))}
-            </div>
-          </div>
-
-          <div className={`tab-panel${tab === 'roster' ? ' active' : ''}`}>
-            <div className="log-bar">
-              <span>Student Roster</span>
-              <input id="roster-search" type="text" placeholder="Search name, NetID…" value={rosterQ} onChange={e => setRosterQ(e.target.value)} />
-              <button className="small-btn" onClick={() => loadRoster()}>Refresh</button>
-            </div>
-            <div id="roster-wrap">
-              {roster.length === 0
-                ? <div style={{ padding: 40, textAlign: 'center', color: 'var(--sub)', fontSize: '.88rem' }}>No roster yet — click Build Roster first.</div>
-                : (
-                  <table id="roster-table">
-                    <thead><tr>{['CustomerID', 'Name', 'Email', 'Building', 'AccountNbr'].map(h => <th key={h}>{h}</th>)}</tr></thead>
-                    <tbody>
-                      {rosterShown.map(p => (
-                        <tr key={p.id}>{[p.id, p.name, p.email, p.building, p.fund].map((v, i) => <td key={i} title={v}>{v}</td>)}</tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-            </div>
-          </div>
-
-          <div className={`tab-panel${tab === 'sheet' ? ' active' : ''}`}>
-            <div className="sheet-nav">
-              {SHEETS.map(s => (
-                <button key={s} className={`sheet-nav-btn${s === sheet ? ' active' : ''}`} onClick={() => setSheet(s)}>{s}</button>
-              ))}
-            </div>
-            <div className="sheet-toolbar">
-              {pdfFilter && (
-                <span className="filter-tag">
-                  Showing: <b>{pdfFilter}</b>
-                  <button className="filter-clear" title="Show all" onClick={() => setPdfFilter('')}>✕</button>
-                </span>
-              )}
-              <span className="spacer" />
-              <button className="small-btn" onClick={() => loadAll()}>Refresh</button>
-            </div>
-            <div id="sheet-wrap">
-              {table.rows.length === 0
-                ? <div id="sheet-empty">No data yet. Run a scan then switch here to review.</div>
-                : (
-                  <table id="sheet-table">
-                    <thead><tr>{table.headers.map(h => <th key={h}>{h}</th>)}</tr></thead>
-                    <tbody>
-                      {table.rows.map(r => (
-                        <tr key={r.id}>
-                          {table.headers.map(h => (
-                            <SheetCell key={h} col={h} value={r.cells[h] ?? ''} row={r.row} busy={busy}
-                              onSave={(col, value) => saveRow(r.id, row => fillCodes({ ...row, [col]: value }))} />
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-            </div>
-          </div>
-        </div>
-      </main>
-
-      <footer>
-        <span>Watcher: <b id="watcher-status" className={watcher ? 'on' : 'off'}>{watcher ? 'on' : 'off'}</b></span>
-        <span>Queue: <b id="queue-count" className={queue > 0 ? 'pending' : ''}>{queue} PDF{queue === 1 ? '' : 's'}</b></span>
-        <span id="proc-status">{running ? `${running} running on GitHub...` : othersActive ? 'A job is running on GitHub...' : ''}</span>
-      </footer>
+      <p className="hint">Click any value to fix a misread. Edited forms need another dry run before posting.</p>
+      <div className="table-card">
+        <table className="table">
+          <thead><tr><th>Name</th><th>NetID</th><th>Location</th><th className="num">Dry ice (lb)</th><th className="num">LN2 (L)</th><th>Dry run</th><th>Scanned from</th><th /></tr></thead>
+          <tbody>
+            {rows.map((r, i) => (
+              <tr key={r.RowID}>
+                <td><EditCell value={r.Name} busy={busy} onSave={save(r, 'Name')} placeholder="(no name)" /></td>
+                <td className="mono"><EditCell value={r.NetID} busy={busy} onSave={v => save(r, 'NetID')(v.trim().toUpperCase())} placeholder="—" /></td>
+                <td>
+                  <select className="cell-select" value={r.Location} disabled={busy} onChange={e => save(r, 'Location')(e.target.value)} aria-label="Location">
+                    {!LOCATIONS.includes(r.Location) && <option value={r.Location}>{r.Location || '—'}</option>}
+                    {LOCATIONS.map(l => <option key={l}>{l}</option>)}
+                  </select>
+                </td>
+                <td className="num"><EditCell value={r.DryIceQty} busy={busy} onSave={save(r, 'DryIceQty')} number placeholder="—" /></td>
+                <td className="num"><EditCell value={r.LN2Qty} busy={busy} onSave={save(r, 'LN2Qty')} number placeholder="—" /></td>
+                <td><CheckBadge c={checks[i]} /></td>
+                <td><span className="trunc muted" title={r.SourcePDF}>{r.SourcePDF}</span><span className="sub">{r.ScanDate}</span></td>
+                <td className="actions"><button className="btn btn--ghost btn--sm" disabled={busy} onClick={() => onSkip(r)}>Skip</button></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </>
   )
 }
 
-/** A quantity with no item code gets the location's code, as the scanner would have set it. */
-function fillCodes(r: Row): Row {
-  const codes = itemCodes(r.Location)
-  return {
-    ...r,
-    DryIceCode: Number(r.DryIceQty) > 0 ? (r.DryIceCode || codes.dry) : r.DryIceCode,
-    LN2Code: Number(r.LN2Qty) > 0 ? (r.LN2Code || codes.ln2) : r.LN2Code,
-  }
-}
-
-/** Turns URLs in a log line into links (failed jobs link to their details on GitHub). */
-function linkify(text: string) {
-  const parts = text.split(/(https:\/\/\S+)/)
-  return parts.map((p, i) => (i % 2 ? <a key={i} className="log-link" href={p} target="_blank" rel="noreferrer">{p}</a> : p))
-}
-
-/** One spreadsheet cell: a status badge, an editable cell (Tab 1 only), or plain text. */
-function SheetCell({ col, value, row, busy, onSave }: {
-  col: string; value: string; row?: Row; busy: boolean; onSave: (col: Column, value: string) => Promise<boolean>
+function EditCell({ value, busy, onSave, placeholder, number }: {
+  value: string; busy: boolean; onSave: (v: string) => Promise<boolean> | void; placeholder?: string; number?: boolean
 }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(value)
+  const [bad, setBad] = useState(false)
   const cancelled = useRef(false)
-  const isTab1 = !!row
-
-  if (col === 'Status') {
-    const badge = <span className={`badge ${BADGE_MAP[value] ?? 'b-pending'}`}>{value || 'Pending'}</span>
-    if (!isTab1 || !value || value === 'Posted') return <td>{badge}</td>
-    const clear = () => {
-      if (busy) { alert('A job is running on GitHub. Wait for it to finish.'); return }
-      if (confirm(`Clear status "${value}"?\n\nThe row will be re-queued so the next Dry Run or Post re-processes it.`)) onSave('Status', '')
-    }
-    return <td className="status-clearable" title="Click to clear status and re-queue for reprocessing" onClick={clear}>{badge}</td>
-  }
-
-  if (isTab1 && EDITABLE.has(col)) {
-    if (editing) {
-      const commit = async () => {
-        setEditing(false)
-        if (cancelled.current) { cancelled.current = false; setDraft(value); return }
-        if (draft !== value && !(await onSave(col as Column, draft))) setDraft(value)
+  if (editing) {
+    const commit = async () => {
+      if (cancelled.current) { cancelled.current = false; setEditing(false); setBad(false); return }
+      let v = draft.trim()
+      if (number && v) {
+        if (!/^\d+(\.\d+)?$/.test(v)) { setBad(true); return }
+        v = String(Math.ceil(Number(v)))
       }
-      return (
-        <td className="editable editing">
-          <input type="text" autoFocus value={draft} onChange={e => setDraft(e.target.value)} onBlur={commit}
-            onFocus={e => e.target.select()}
-            onKeyDown={e => {
-              if (e.key === 'Enter') e.currentTarget.blur()
-              if (e.key === 'Escape') { cancelled.current = true; e.currentTarget.blur() }
-            }} />
-        </td>
-      )
+      setEditing(false)
+      if (v !== value) await onSave(v)
     }
     return (
-      <td className="editable" title="Click to edit" onClick={() => {
-        if (busy) { alert('A job is running on GitHub. Wait for it to finish.'); return }
-        setDraft(value); setEditing(true)
-      }}>{value}</td>
+      <input className="cell-input" autoFocus value={draft} inputMode={number ? 'decimal' : undefined} aria-invalid={bad}
+        style={bad ? { outlineColor: 'var(--bad-dot)' } : undefined}
+        onChange={e => { setDraft(e.target.value); setBad(false) }} onFocus={e => e.target.select()} onBlur={commit}
+        onKeyDown={e => {
+          if (e.key === 'Enter') e.currentTarget.blur()
+          if (e.key === 'Escape') { cancelled.current = true; e.currentTarget.blur() }
+        }} />
     )
   }
-  return <td title={value}>{value}</td>
+  return (
+    <span className={`cell${value ? '' : ' cell--empty'}`} role="button" tabIndex={busy ? -1 : 0} title={busy ? 'Wait for the job to finish' : 'Click to edit'}
+      onClick={() => { if (!busy) { setDraft(value); setEditing(true) } }}
+      onKeyDown={e => { if (!busy && e.key === 'Enter') { setDraft(value); setEditing(true) } }}>
+      {value || placeholder}
+    </span>
+  )
+}
+
+// ── All forms: everything already routed ─────────────────────────────────
+const inFilter = (r: Row, f: Filter) => f === 'all' || (f === 'aside' ? ['Skipped', 'Duplicate'].includes(r.Status) : r.Status === f)
+
+function AllForms({ rows, filter, setFilter, pdf, setPdf, q, setQ, busy, onRequeue }: {
+  rows: Row[]; filter: Filter; setFilter: (f: Filter) => void; pdf: string; setPdf: (p: string) => void
+  q: string; setQ: (q: string) => void; busy: boolean; onRequeue: (r: Row) => void
+}) {
+  const chips: [Filter, string][] = [['all', 'All'], ['Posted', 'Posted'], ['No Account', 'No account'], ['No Fund', 'No fund'], ['Needs Review', 'Needs review'], ['aside', 'Set aside']]
+  const pdfs = useMemo(() => [...new Set(rows.map(r => r.SourcePDF))].reverse(), [rows])
+  const shown = useMemo(() => {
+    const s = q.trim().toLowerCase()
+    return [...rows].reverse().filter(r => inFilter(r, filter) && (!pdf || r.SourcePDF === pdf)
+      && (!s || [r.Name, r.NetID, r.IssueID, r.Notes].some(v => v.toLowerCase().includes(s))))
+  }, [rows, filter, pdf, q])
+
+  if (!rows.length) return <Empty title="No forms yet">Forms land here once they're posted, or set aside with the reason.</Empty>
+  return (
+    <>
+      <div className="chips">
+        {chips.map(([f, label]) => {
+          const n = rows.filter(r => inFilter(r, f)).length
+          if (f !== 'all' && f !== filter && !n) return null
+          return <button key={f} className={`chip${filter === f ? ' chip--on' : ''}`} onClick={() => setFilter(f)}>{label} <span className="chip__n">{n}</span></button>
+        })}
+      </div>
+      <div className="toolbar">
+        <input className="input input--search" value={q} onChange={e => setQ(e.target.value)} placeholder="Search name, NetID or issue" aria-label="Search forms" />
+        <select className="input" value={pdf} onChange={e => setPdf(e.target.value)} aria-label="Scanned PDF">
+          <option value="">All PDFs</option>
+          {pdfs.map(p => <option key={p} value={p}>{p}</option>)}
+        </select>
+      </div>
+      {!shown.length ? <p className="hint">No forms match.</p> : (
+        <div className="table-card">
+          <table className="table">
+            <thead><tr><th>Status</th><th>Name</th><th>NetID</th><th>Items</th><th>Result</th><th>Scanned</th><th /></tr></thead>
+            <tbody>
+              {shown.slice(0, FORMS_SHOWN).map(r => (
+                <tr key={r.RowID}>
+                  <td><StatusBadge status={r.Status} /></td>
+                  <td>{r.Name || <span className="faint">(no name)</span>}<span className="sub">{r.Location}</span></td>
+                  <td className="mono">{r.NetID}</td>
+                  <td className="nowrap">{qtyText(r)}</td>
+                  <td>{r.Status === 'Posted'
+                    ? <>Issue <span className="mono">{r.IssueID}</span><span className="sub">{[r.IssuedBy && `by ${r.IssuedBy}`, r.RoutedAt.slice(0, 16)].filter(Boolean).join(', ')}</span></>
+                    : <span className="muted">{r.Notes}</span>}</td>
+                  <td className="nowrap">{r.ScanDate}<span className="sub trunc" title={r.SourcePDF}>{r.SourcePDF}</span></td>
+                  <td className="actions">{r.Status !== 'Posted' && <button className="btn btn--ghost btn--sm" disabled={busy} onClick={() => onRequeue(r)}>Send back</button>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {shown.length > FORMS_SHOWN && <p className="hint">Showing the newest {FORMS_SHOWN} of {shown.length}. Search or pick a PDF to narrow it down.</p>}
+    </>
+  )
+}
+
+// ── Roster ───────────────────────────────────────────────────────────────
+function RosterView({ people, q, setQ }: { people: Person[]; q: string; setQ: (q: string) => void }) {
+  const shown = useMemo(() => {
+    const s = q.trim().toLowerCase()
+    return s ? people.filter(p => [p.id, p.name, p.email, p.building, p.fund].some(v => v.toLowerCase().includes(s))) : people
+  }, [people, q])
+  if (!people.length) return <Empty title="No roster yet">Refresh the roster in step 1 to pull everyone from Llumin.</Empty>
+  return (
+    <>
+      <div className="toolbar">
+        <input className="input input--search" value={q} onChange={e => setQ(e.target.value)} placeholder="Search name, NetID, email or fund" aria-label="Search roster" />
+        <span className="toolbar__spacer" />
+        <span className="hint">{shown.length === people.length ? `${people.length.toLocaleString()} people` : `${shown.length} of ${people.length.toLocaleString()}`}</span>
+      </div>
+      <div className="table-card">
+        <table className="table">
+          <thead><tr><th>NetID</th><th>Name</th><th>Email</th><th>Building</th><th>Fund</th></tr></thead>
+          <tbody>
+            {shown.slice(0, 500).map(p => (
+              <tr key={p.id}>
+                <td className="mono">{p.id}</td>
+                <td>{p.name}</td>
+                <td className="nowrap">{p.email}</td>
+                <td className="nowrap">{p.building}</td>
+                <td>{p.fund ? <span className="mono">{p.fund}</span> : <span className="faint">No fund</span>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {shown.length > 500 && <p className="hint">Showing the first 500. Search to find someone.</p>}
+    </>
+  )
+}
+
+// ── Activity ─────────────────────────────────────────────────────────────
+function Activity({ lines, onClear }: { lines: Line[]; onClear: () => void }) {
+  const end = useRef<HTMLDivElement>(null)
+  useEffect(() => { end.current?.scrollIntoView({ block: 'nearest' }) }, [lines])
+  if (!lines.length) return <Empty title="No activity yet">What you do on this page is listed here until you close it.</Empty>
+  return (
+    <>
+      <div className="toolbar"><span className="hint">This session</span><span className="toolbar__spacer" /><button className="btn btn--sm" onClick={onClear}>Clear</button></div>
+      <div className="log">
+        {lines.map(l => (
+          <div key={l.id} className={`log__line${l.tone === 'head' ? ' log__line--head' : ''}`}>
+            <span className="log__time">{l.ts}</span>
+            <span className={`log__text${l.tone && l.tone !== 'head' ? ` log__text--${l.tone}` : ''}`}>{linkify(l.text)}</span>
+          </div>
+        ))}
+        <div ref={end} />
+      </div>
+    </>
+  )
+}
+
+function linkify(text: string) {
+  return text.split(/(https:\/\/\S+)/).map((p, i) => (i % 2 ? <a key={i} href={p} target="_blank" rel="noreferrer">Details on GitHub</a> : p))
 }

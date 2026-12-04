@@ -38,8 +38,18 @@ export function disconnect() { del(TOKEN_KEY); del(EMAIL_KEY) }
 
 /** GitHub said the saved token is no good: log out and show the login page with a note. */
 export function watchForRejectedToken() {
-  addEventListener('github-token-rejected', () => {
-    if (!savedToken()) return
+  let checking = false
+  addEventListener('github-token-rejected', async () => {
+    const token = savedToken()
+    if (!token || checking) return
+    // A single 401 can be a GitHub hiccup: ask once more before signing anyone out.
+    checking = true
+    try {
+      const res = await fetch(`https://api.github.com/repos/${config.dataRepo.owner}/${config.dataRepo.name}`, {
+        headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json' }, cache: 'no-store',
+      })
+      if (res.status !== 401) return
+    } catch { return } finally { checking = false }
     disconnect()
     try { sessionStorage.setItem(NOTE_KEY, 'Your sign-in expired. Sign in again to keep going.') } catch { /* ignore */ }
     location.reload()
