@@ -5,6 +5,8 @@ export const config = {
   dataRepo: { owner: 'cb156rice', name: 'stockroom-issues' },
   workflows: {
     roster: 'refresh-roster.yml',
+    scan: 'scan.yml',
+    post: 'post.yml',
   },
   google: {
     /** OAuth client ID (type "Web application"). Shared with the cylinder tracker's Google Cloud project. */

@@ -110,3 +110,23 @@ button { font: inherit; color: inherit; }
 .table tr:last-child td { border-bottom: 0; }
 .table td.mono { font-size: 12.5px; white-space: nowrap; }
 .table td:nth-child(3), .table td:nth-child(4) { white-space: nowrap; }
+
+/* ---- Scan / check / results ---- */
+.nowrap { white-space: nowrap; }
+.small { font-size: 12.5px; }
+.actions { display: flex; gap: 8px; }
+.scan__pick { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+.issuer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.input--sm { height: 34px; font-size: 14px; padding: 0 8px; min-width: 70px; }
+.issuer .input--sm { width: 110px; }
+.btn--sm { height: 34px; padding: 0 12px; font-size: 13px; }
+.row-actions { white-space: nowrap; text-align: right; }
+.row-actions > * + * { margin-left: 12px; }
+.link-btn--muted { color: var(--muted); }
+.link-btn:disabled { opacity: .5; cursor: default; text-decoration: none; }
+.table tr.editing td { background: var(--tint); }
+.seg { display: flex; gap: 4px; background: var(--tint-2); padding: 3px; border-radius: 7px; align-self: flex-start; flex-wrap: wrap; }
+.seg button { border: 0; background: none; border-radius: 5px; padding: 7px 12px; font-size: 13px; font-weight: 600; color: var(--muted); cursor: pointer; }
+.seg button.seg__on { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+.seg__n { font-weight: 500; color: var(--faint); margin-left: 2px; }
+.panel > .link-btn { align-self: flex-start; }
