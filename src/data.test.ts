@@ -25,7 +25,7 @@ describe('rows', () => {
 
 describe('helpers', () => {
   it('reads a NetID from a Rice email', () => {
-    expect(netIdFromEmail('cb156@rice.edu')).toBe('CB156')
+    expect(netIdFromEmail('ab12@rice.edu')).toBe('AB12')
     expect(netIdFromEmail('first.last@rice.edu')).toBe('')
     expect(netIdFromEmail(null)).toBe('')
   })

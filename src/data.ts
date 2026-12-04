@@ -62,7 +62,7 @@ export function checkFor(preview: Preview | null, row: Row): PreviewRow | null {
 
 const NETID = /^[A-Za-z]{1,5}\d{1,4}$/
 export const isNetId = (s: string) => NETID.test(s.trim())
-/** cb156@rice.edu → CB156 */
+/** ab12@rice.edu → AB12 */
 export function netIdFromEmail(email: string | null): string {
   const local = (email ?? '').split('@')[0]
   return isNetId(local) ? local.toUpperCase() : ''
