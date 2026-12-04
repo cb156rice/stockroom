@@ -361,7 +361,7 @@ export function Workbench({ gh }: { gh: GitHub }) {
               <label>Signed in as</label>
               <div className="acct-line">{email ?? 'GitHub key'}</div>
               <label>Posting as (NetID)</label>
-              <input type="text" value={issuedBy} readOnly={!!emailNetId} placeholder="e.g. cb156"
+              <input type="text" value={issuedBy} readOnly={!!emailNetId} placeholder="e.g. ab12"
                 onChange={e => setIssuedBy(e.target.value.trim().toUpperCase())} />
               <div className="acct-row"><button className="small-btn" onClick={logOut}>Log out</button></div>
             </div>
