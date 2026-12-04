@@ -1,0 +1,10 @@
+node_modules
+dist
+*.local
+.env*
+.DS_Store
+client_secret*.json
+# This repo is public: never put data here. Data lives in the private stockroom-issues repo.
+*.csv
+*.xlsx
+*.pdf
